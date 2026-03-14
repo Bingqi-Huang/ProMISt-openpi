@@ -43,8 +43,16 @@ import openpi.models.gemma
 import openpi.models.model
 import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
+import openpi.shared.download as _download
 from openpi.training import utils
 import openpi.training.config as _config
+
+
+def resolve_checkpoint_dir(checkpoint_dir: str) -> str:
+    """Materialize remote checkpoints locally before Orbax touches them."""
+    if checkpoint_dir.startswith("gs://"):
+        return str(_download.maybe_download(checkpoint_dir))
+    return os.path.abspath(checkpoint_dir)
 
 
 def slice_paligemma_state_dict(state_dict, config):
@@ -397,6 +405,7 @@ def slice_initial_orbax_checkpoint(checkpoint_dir: str, restore_precision: str |
     """Load and process params by restoring via JAX model loader first.
     This respects dtype conversions that occur during model restore.
     """
+    checkpoint_dir = resolve_checkpoint_dir(checkpoint_dir)
     # Use repository restore utility to load a pure dict of params (value suffix removed)
     params = openpi.models.model.restore_params(
         f"{checkpoint_dir}/params/", restore_type=np.ndarray, dtype=restore_precision
@@ -412,7 +421,7 @@ def load_jax_model_and_print_keys(checkpoint_dir: str):
     Args:
         checkpoint_dir: Path to the checkpoint directory
     """
-    checkpoint_dir = os.path.abspath(checkpoint_dir) if not checkpoint_dir.startswith("gs://") else checkpoint_dir
+    checkpoint_dir = resolve_checkpoint_dir(checkpoint_dir)
     # Initialize checkpointer
     checkpointer = ocp.PyTreeCheckpointer()
     metadata = checkpointer.metadata(f"{checkpoint_dir}/params")
@@ -431,6 +440,8 @@ def convert_pi0_checkpoint(
         output_path: Path to save the converted PyTorch model
         model_config: Model config
     """
+    checkpoint_dir = resolve_checkpoint_dir(checkpoint_dir)
+
     print(f"Converting PI0 checkpoint from {checkpoint_dir} to {output_path}")
     print(f"Model config: {model_config}")
 
@@ -517,7 +528,15 @@ def convert_pi0_checkpoint(
     all_params = {**paligemma_params, **gemma_params, **projection_params}
 
     # Load state dict
-    pi0_model.load_state_dict(all_params, strict=False)
+    load_result = pi0_model.load_state_dict(all_params, strict=False)
+    if load_result.missing_keys:
+        print("Missing keys during conversion:")
+        for key in load_result.missing_keys:
+            print(f"  - {key}")
+    if load_result.unexpected_keys:
+        print("Unexpected keys during conversion:")
+        for key in load_result.unexpected_keys:
+            print(f"  - {key}")
 
     if precision == "float32":
         pi0_model = pi0_model.to(torch.float32)
@@ -533,12 +552,15 @@ def convert_pi0_checkpoint(
     safetensors.torch.save_model(pi0_model, os.path.join(output_path, "model.safetensors"))
 
     # Copy assets folder if it exists
-    assets_source = pathlib.Path(checkpoint_dir).parent / "assets"
+    assets_source = pathlib.Path(checkpoint_dir) / "assets"
     if assets_source.exists():
         assets_dest = pathlib.Path(output_path) / "assets"
         if assets_dest.exists():
             shutil.rmtree(assets_dest)
         shutil.copytree(assets_source, assets_dest)
+        print(f"Copied assets to {assets_dest}")
+    else:
+        print(f"WARNING: no assets directory found at {assets_source}")
 
     # Save config as JSON for reference
     config_dict = {

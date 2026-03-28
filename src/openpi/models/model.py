@@ -312,7 +312,11 @@ def restore_params(
 
     with ocp.PyTreeCheckpointer() as ckptr:
         metadata = ckptr.metadata(params_path)
-        item = {"params": metadata["params"]}
+        # Newer Orbax returns StepMetadata, while older versions return a
+        # mapping-like metadata object. Support both forms.
+        item_metadata = metadata.item_metadata if hasattr(metadata, "item_metadata") else metadata
+        params_metadata = item_metadata["params"] if "params" in item_metadata else item_metadata
+        item = {"params": params_metadata}
 
         params = ckptr.restore(
             params_path,
